@@ -1,15 +1,27 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Midia, StatusSerie, STATUS_LABELS } from "@/lib/types";
 import { buscarMidias, salvarMidia, excluirMidia } from "@/lib/midiasApi";
-import { supabaseConfigurado } from "@/lib/supabaseClient";
+import { supabase, supabaseConfigurado } from "@/lib/supabaseClient";
 import { SeriesCard } from "@/components/SeriesCard";
 import { MediaForm } from "@/components/MediaForm";
+import { Backup } from "@/components/Backup";
 import { buscarSerie, buscarDetalhesSerie, calcularNovidade } from "@/lib/tmdb";
-import { Clapperboard, RefreshCw, List, Cloud, HardDrive, CheckCheck, Eye, ChevronDown } from "lucide-react";
+import {
+  Clapperboard,
+  RefreshCw,
+  List,
+  Cloud,
+  CloudOff,
+  CheckCheck,
+  Eye,
+  ChevronDown,
+  AlertTriangle,
+} from "lucide-react";
 
-const SEED_KEY = "controle-series:seeded-v1";
+// Marca que a limpeza dos dados antigos (salvos em cada navegador) já foi feita
+const LIMPEZA_KEY = "controle-series:limpeza-v2";
 
 // Ordem em que os grupos de status aparecem na lista e no contador
 const ORDEM_STATUS: StatusSerie[] = [
@@ -19,28 +31,18 @@ const ORDEM_STATUS: StatusSerie[] = [
   "finalizado",
 ];
 
-function dadosIniciais(): Midia[] {
-  const base = [
-    { nome: "CANGAÇO NOVO", pessoa: "Luiz", temporada: 1, episodio: 2, minutos: 0 },
-    { nome: "SAFE", pessoa: "Kaly", temporada: 1, episodio: 7, minutos: 5 },
-    { nome: "SCORPION", pessoa: "Luiz", temporada: 2, episodio: 10, minutos: 0 },
-    { nome: "DE FÉRIAS COM O EX DIRETORIA", pessoa: "Luiz", temporada: 2, episodio: 9, minutos: 0 },
-    { nome: "O RESIDENTE", pessoa: "Kaly", temporada: 1, episodio: 8, minutos: 15 },
-    { nome: "GREYS ANATOMY", pessoa: "Kaly", temporada: 22, episodio: 19, minutos: 0 },
-  ];
-  return base.map((b) => ({
-    id: crypto.randomUUID(),
-    nome: b.nome,
-    tipo: "serie" as const,
-    pessoa: b.pessoa,
-    temporada: b.temporada,
-    episodio: b.episodio,
-    minutos: b.minutos,
-    status: "assistindo" as const,
-    ultimaTemporadaVista: b.temporada,
-    ultimoEpisodioVisto: b.episodio,
-    novidade: null,
-  }));
+// Apaga, uma única vez por aparelho, o que ficou salvo no navegador.
+// Daqui pra frente o banco é a única fonte da verdade.
+function limparDadosAntigos() {
+  try {
+    if (window.localStorage.getItem(LIMPEZA_KEY)) return;
+    Object.keys(window.localStorage)
+      .filter((k) => k.startsWith("controle-series"))
+      .forEach((k) => window.localStorage.removeItem(k));
+    window.localStorage.setItem(LIMPEZA_KEY, "1");
+  } catch {
+    // navegador sem acesso ao localStorage: nada a limpar
+  }
 }
 
 export default function Page() {
@@ -48,6 +50,7 @@ export default function Page() {
   const [checando, setChecando] = useState(false);
   const [confirmandoTodas, setConfirmandoTodas] = useState(false);
   const [carregando, setCarregando] = useState(true);
+  const [erro, setErro] = useState<string | null>(null);
   const [editando, setEditando] = useState<Midia | null>(null);
   // Controla quais seções de status estão abertas. Começa só com
   // "assistindo" aberta; as outras vêm fechadas.
@@ -59,23 +62,68 @@ export default function Page() {
     setGruposAbertos((prev) => ({ ...prev, [status]: !prev[status] }));
   }
 
-  async function recarregar() {
-    const dados = await buscarMidias();
-    setMidias(dados);
-    return dados;
+  // Busca a lista no banco. Usada ao abrir, ao voltar pra aba e no tempo real.
+  const recarregar = useCallback(async () => {
+    try {
+      const dados = await buscarMidias();
+      setMidias(dados);
+      setErro(null);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "";
+      setErro(
+        msg.startsWith("Supabase não configurado")
+          ? msg
+          : "Não foi possível carregar do banco. Verifique a conexão."
+      );
+    }
+  }, []);
+
+  // Roda uma gravação no banco. Se falhar, recarrega o que está salvo de verdade
+  // e avisa, em vez de mostrar uma mudança que não foi salva.
+  async function executar(fn: () => Promise<unknown>) {
+    try {
+      await fn();
+    } catch {
+      await recarregar();
+      setErro("Não foi possível salvar essa alteração. Tente de novo.");
+    }
   }
 
   useEffect(() => {
-    recarregar().then(async (dados) => {
-      const jaSemeado = typeof window !== "undefined" && window.localStorage.getItem(SEED_KEY);
-      if ((!dados || dados.length === 0) && !jaSemeado) {
-        const iniciais = dadosIniciais();
-        setMidias(iniciais);
-        await Promise.all(iniciais.map((m) => salvarMidia(m)));
-        window.localStorage.setItem(SEED_KEY, "1");
-      }
-    }).finally(() => setCarregando(false));
-  }, []);
+    limparDadosAntigos();
+    recarregar().finally(() => setCarregando(false));
+
+    // Ao voltar pra aba/janela (ex.: abriu o notebook), puxa a lista atualizada
+    const aoVoltar = () => {
+      if (document.visibilityState === "visible") recarregar();
+    };
+    document.addEventListener("visibilitychange", aoVoltar);
+    window.addEventListener("focus", aoVoltar);
+
+    // Tempo real: se o outro aparelho mudar algo, atualiza aqui sozinho
+    let canal: any = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (supabase) {
+      canal = supabase
+        .channel("midias-sync")
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "midias" },
+          () => {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => recarregar(), 400);
+          }
+        )
+        .subscribe();
+    }
+
+    return () => {
+      document.removeEventListener("visibilitychange", aoVoltar);
+      window.removeEventListener("focus", aoVoltar);
+      if (timer) clearTimeout(timer);
+      if (canal && supabase) supabase.removeChannel(canal);
+    };
+  }, [recarregar]);
 
   const stats = useMemo(() => {
     const series = midias.filter((m) => m.tipo === "serie").length;
@@ -93,14 +141,12 @@ export default function Page() {
     })).filter((g) => g.itens.length > 0);
   }, [midias]);
 
-  // Contagem rápida de quantas mídias estão "assistindo" agora,
-  // usada no card de estatísticas no lugar das horas assistidas
   const assistindoAgora = useMemo(
     () => midias.filter((m) => m.status === "assistindo").length,
     [midias]
   );
 
-  // Quantidade de itens com novidade pendente (novo episódio/temporada)
+  // Itens com novidade pendente (novo episódio/temporada)
   const novidadesPendentes = useMemo(
     () => midias.filter((m) => m.novidade),
     [midias]
@@ -108,12 +154,12 @@ export default function Page() {
 
   async function handleAdd(nova: Midia) {
     setMidias((prev) => [nova, ...prev]);
-    await salvarMidia(nova);
+    await executar(() => salvarMidia(nova));
   }
 
   async function handleDelete(id: string) {
     setMidias((prev) => prev.filter((m) => m.id !== id));
-    await excluirMidia(id);
+    await executar(() => excluirMidia(id));
   }
 
   async function handleUpdate(atualizada: Midia) {
@@ -122,11 +168,9 @@ export default function Page() {
       ultimaTemporadaVista: atualizada.temporada,
       ultimoEpisodioVisto: atualizada.episodio,
     };
-    setMidias((prev) =>
-      prev.map((m) => (m.id === comSync.id ? comSync : m))
-    );
+    setMidias((prev) => prev.map((m) => (m.id === comSync.id ? comSync : m)));
     setEditando(null);
-    await salvarMidia(comSync);
+    await executar(() => salvarMidia(comSync));
   }
 
   async function handleUpdateStatus(id: string, status: StatusSerie) {
@@ -134,7 +178,7 @@ export default function Page() {
     if (!alvo) return;
     const atualizada = { ...alvo, status };
     setMidias((prev) => prev.map((m) => (m.id === id ? atualizada : m)));
-    await salvarMidia(atualizada);
+    await executar(() => salvarMidia(atualizada));
   }
 
   async function handleMarcarVisto(id: string) {
@@ -147,7 +191,7 @@ export default function Page() {
       novidade: null,
     };
     setMidias((prev) => prev.map((m) => (m.id === id ? atualizada : m)));
-    await salvarMidia(atualizada);
+    await executar(() => salvarMidia(atualizada));
   }
 
   // Confirma TODAS as novidades pendentes de uma vez só
@@ -166,7 +210,9 @@ export default function Page() {
         prev.map((m) => atualizadas.find((a) => a.id === m.id) || m)
       );
 
-      await Promise.all(atualizadas.map((m) => salvarMidia(m)));
+      await executar(() =>
+        Promise.all(atualizadas.map((m) => salvarMidia(m)))
+      );
     } finally {
       setConfirmandoTodas(false);
     }
@@ -197,7 +243,9 @@ export default function Page() {
       setMidias((prev) =>
         prev.map((m) => atualizadas.find((a) => a.id === m.id) || m)
       );
-      await Promise.all(atualizadas.map((m) => salvarMidia(m)));
+      await executar(() =>
+        Promise.all(atualizadas.map((m) => salvarMidia(m)))
+      );
     } finally {
       setChecando(false);
     }
@@ -266,6 +314,20 @@ export default function Page() {
       </div>
 
       <div className="max-w-2xl mx-auto px-4 mt-8 flex flex-col gap-4">
+        {/* Aviso quando o banco não conecta ou algo não foi salvo */}
+        {erro && (
+          <div className="bg-red-500/10 border border-red-500/40 text-red-300 rounded-xl px-4 py-3 text-sm flex items-start gap-2">
+            <AlertTriangle size={18} className="mt-0.5 shrink-0" />
+            <span className="flex-1 text-left">{erro}</span>
+            <button
+              onClick={() => recarregar()}
+              className="underline font-medium shrink-0"
+            >
+              Tentar de novo
+            </button>
+          </div>
+        )}
+
         <button
           onClick={checarNovidades}
           disabled={checando}
@@ -361,14 +423,16 @@ export default function Page() {
           )}
         </div>
 
-        <p className="text-center text-xs text-zinc-600 mt-4 flex items-center justify-center gap-1">
-          {supabaseConfigurado ? (
+        <Backup midias={midias} onImportado={recarregar} />
+
+        <p className="text-center text-xs text-zinc-600 mt-2 flex items-center justify-center gap-1">
+          {supabaseConfigurado && !erro ? (
             <>
               <Cloud size={14} /> Sincronizado na nuvem
             </>
           ) : (
             <>
-              <HardDrive size={14} /> Salvo neste navegador (configure o Supabase para sincronizar)
+              <CloudOff size={14} /> Sem conexão com o banco
             </>
           )}
         </p>

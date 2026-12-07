@@ -1,8 +1,19 @@
 import { Midia } from "./types";
 import { supabase, supabaseConfigurado } from "./supabaseClient";
-import { loadMidias as loadLocal, saveMidias as saveLocal } from "./storage";
 
 const TABLE = "midias";
+
+// O banco é a ÚNICA fonte da verdade: nada é guardado no navegador.
+// Se o banco falhar, as funções lançam erro e a tela avisa.
+
+function exigirBanco() {
+  if (!supabaseConfigurado || !supabase) {
+    throw new Error(
+      "Supabase não configurado. Cole a URL e a chave em lib/supabaseClient.ts."
+    );
+  }
+  return supabase;
+}
 
 function paraLinha(m: Midia) {
   return {
@@ -42,36 +53,23 @@ function daLinha(r: any): Midia {
 }
 
 export async function buscarMidias(): Promise<Midia[]> {
-  if (!supabaseConfigurado || !supabase) {
-    return loadLocal();
-  }
-  const { data, error } = await supabase
+  const db = exigirBanco();
+  const { data, error } = await db
     .from(TABLE)
     .select("*")
     .order("criado_em", { ascending: false });
-  if (error) {
-    console.error("Erro ao buscar mídias do Supabase:", error.message);
-    return loadLocal();
-  }
+  if (error) throw new Error(error.message);
   return (data || []).map(daLinha);
 }
 
 export async function salvarMidia(m: Midia): Promise<void> {
-  if (!supabaseConfigurado || !supabase) {
-    const atuais = loadLocal();
-    const semEla = atuais.filter((x) => x.id !== m.id);
-    saveLocal([m, ...semEla]);
-    return;
-  }
-  const { error } = await supabase.from(TABLE).upsert(paraLinha(m));
-  if (error) console.error("Erro ao salvar mídia no Supabase:", error.message);
+  const db = exigirBanco();
+  const { error } = await db.from(TABLE).upsert(paraLinha(m));
+  if (error) throw new Error(error.message);
 }
 
 export async function excluirMidia(id: string): Promise<void> {
-  if (!supabaseConfigurado || !supabase) {
-    saveLocal(loadLocal().filter((m) => m.id !== id));
-    return;
-  }
-  const { error } = await supabase.from(TABLE).delete().eq("id", id);
-  if (error) console.error("Erro ao excluir mídia no Supabase:", error.message);
+  const db = exigirBanco();
+  const { error } = await db.from(TABLE).delete().eq("id", id);
+  if (error) throw new Error(error.message);
 }
