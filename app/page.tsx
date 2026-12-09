@@ -18,6 +18,7 @@ import {
   Eye,
   ChevronDown,
   AlertTriangle,
+  Info,
 } from "lucide-react";
 
 // Marca que a limpeza dos dados antigos (salvos em cada navegador) já foi feita
@@ -51,6 +52,8 @@ export default function Page() {
   const [confirmandoTodas, setConfirmandoTodas] = useState(false);
   const [carregando, setCarregando] = useState(true);
   const [erro, setErro] = useState<string | null>(null);
+  // Mensagem do resultado da checagem de novidades (some sozinha em 6s)
+  const [aviso, setAviso] = useState<{ tipo: "ok" | "info" | "erro"; texto: string } | null>(null);
   const [editando, setEditando] = useState<Midia | null>(null);
   // Controla quais seções de status estão abertas. Começa só com
   // "assistindo" aberta; as outras vêm fechadas.
@@ -124,6 +127,12 @@ export default function Page() {
       if (canal && supabase) supabase.removeChannel(canal);
     };
   }, [recarregar]);
+
+  useEffect(() => {
+    if (!aviso) return;
+    const t = setTimeout(() => setAviso(null), 6000);
+    return () => clearTimeout(t);
+  }, [aviso]);
 
   const stats = useMemo(() => {
     const series = midias.filter((m) => m.tipo === "serie").length;
@@ -220,32 +229,92 @@ export default function Page() {
 
   async function checarNovidades() {
     setChecando(true);
+    setAviso(null);
     try {
+      const series = midias.filter((m) => m.tipo === "serie");
+      if (series.length === 0) {
+        setAviso({ tipo: "info", texto: "Não há séries na lista para checar." });
+        return;
+      }
+
+      let falhas = 0;
+      let movidas = 0;
+
       const atualizadas = await Promise.all(
-        midias
-          .filter((m) => m.tipo === "serie")
-          .map(async (m) => {
-            try {
-              let tmdbId = m.tmdbId;
-              if (!tmdbId) {
-                const resultados = await buscarSerie(m.nome);
-                if (resultados.length === 0) return m;
-                tmdbId = resultados[0].id;
-              }
-              const detalhes = await buscarDetalhesSerie(tmdbId);
-              const { novidade, tmdbStatus } = calcularNovidade(m, detalhes);
-              return { ...m, tmdbId, novidade, tmdbStatus };
-            } catch {
-              return m;
+        series.map(async (m) => {
+          try {
+            let tmdbId = m.tmdbId;
+            if (!tmdbId) {
+              const resultados = await buscarSerie(m.nome);
+              if (resultados.length === 0) return m;
+              tmdbId = resultados[0].id;
             }
-          })
+            const detalhes = await buscarDetalhesSerie(tmdbId);
+            const { novidade, tmdbStatus } = calcularNovidade(m, detalhes);
+
+            // Estava aguardando nova temporada e ela saiu: sobe direto pra "Assistindo"
+            const sobeParaAssistindo =
+              m.status === "aguardando_temporada" && novidade === "nova_temporada";
+            if (sobeParaAssistindo) movidas++;
+
+            return {
+              ...m,
+              tmdbId,
+              novidade,
+              tmdbStatus,
+              status: sobeParaAssistindo ? ("assistindo" as StatusSerie) : m.status,
+            };
+          } catch {
+            falhas++;
+            return m;
+          }
+        })
       );
+
       setMidias((prev) =>
         prev.map((m) => atualizadas.find((a) => a.id === m.id) || m)
       );
       await executar(() =>
         Promise.all(atualizadas.map((m) => salvarMidia(m)))
       );
+
+      // Mensagem de resultado
+      if (falhas === series.length) {
+        setAviso({
+          tipo: "erro",
+          texto:
+            "Não foi possível acessar o TMDB. Sua internet ou a rede (ex.: rede de empresa) pode estar bloqueando.",
+        });
+        return;
+      }
+
+      const comNovidade = atualizadas.filter((m) => m.novidade).length;
+      const sufixoFalhas =
+        falhas > 0 ? ` (${falhas} não puderam ser checadas)` : "";
+
+      if (comNovidade > 0 || movidas > 0) {
+        const partes: string[] = [];
+        if (comNovidade > 0) {
+          partes.push(
+            comNovidade === 1
+              ? "1 série com novidade"
+              : `${comNovidade} séries com novidades`
+          );
+        }
+        if (movidas > 0) {
+          partes.push(
+            movidas === 1
+              ? "1 voltou para Assistindo"
+              : `${movidas} voltaram para Assistindo`
+          );
+        }
+        setAviso({ tipo: "ok", texto: partes.join(" · ") + sufixoFalhas });
+      } else {
+        setAviso({
+          tipo: "info",
+          texto: "Não há atualizações ainda." + sufixoFalhas,
+        });
+      }
     } finally {
       setChecando(false);
     }
@@ -336,6 +405,27 @@ export default function Page() {
           <RefreshCw size={18} className={checando ? "animate-spin" : ""} />
           {checando ? "Checando novidades..." : "Checar novos episódios/temporadas"}
         </button>
+
+        {aviso && (
+          <div
+            className={`rounded-xl px-4 py-3 text-sm flex items-start gap-2 border ${
+              aviso.tipo === "ok"
+                ? "bg-green-500/10 border-green-500/40 text-green-300"
+                : aviso.tipo === "erro"
+                ? "bg-red-500/10 border-red-500/40 text-red-300"
+                : "bg-white/5 border-white/10 text-zinc-300"
+            }`}
+          >
+            {aviso.tipo === "ok" ? (
+              <CheckCheck size={18} className="mt-0.5 shrink-0" />
+            ) : aviso.tipo === "erro" ? (
+              <AlertTriangle size={18} className="mt-0.5 shrink-0" />
+            ) : (
+              <Info size={18} className="mt-0.5 shrink-0" />
+            )}
+            <span className="text-left">{aviso.texto}</span>
+          </div>
+        )}
 
         {/* Aparece só quando existe pelo menos 1 novidade pendente */}
         {novidadesPendentes.length > 0 && (

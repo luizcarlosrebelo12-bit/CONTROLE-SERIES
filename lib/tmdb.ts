@@ -4,6 +4,17 @@ const BASE_URL = "https://api.themoviedb.org/3";
 
 const TMDB_API_KEY = "51b905a2437f7a301f3be09d887efe9a";
 
+// Se o TMDB não responder em 10s (ex.: rede bloqueando), desiste e lança erro
+async function fetchComTimeout(url: string, ms = 10000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export interface TmdbSearchResult {
   id: number;
   name: string;
@@ -15,7 +26,7 @@ export async function buscarSerie(nome: string): Promise<TmdbSearchResult[]> {
   const url = `${BASE_URL}/search/tv?query=${encodeURIComponent(
     nome
   )}&language=pt-BR&api_key=${TMDB_API_KEY}`;
-  const res = await fetch(url);
+  const res = await fetchComTimeout(url);
   if (!res.ok) throw new Error("Falha ao buscar série no TMDB");
   const data = await res.json();
   return data.results || [];
@@ -40,7 +51,7 @@ export async function buscarDetalhesSerie(
   tmdbId: number
 ): Promise<TmdbTvDetails> {
   const url = `${BASE_URL}/tv/${tmdbId}?language=pt-BR&api_key=${TMDB_API_KEY}`;
-  const res = await fetch(url);
+  const res = await fetchComTimeout(url);
   if (!res.ok) throw new Error("Falha ao buscar detalhes da série no TMDB");
   return res.json();
 }
